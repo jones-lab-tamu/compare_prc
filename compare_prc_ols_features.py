@@ -14,9 +14,9 @@ This version avoids statsmodels MixedLM numerical failures, and instead uses:
        - advance area and delay area
        - peak-to-trough amplitude
        - (NEW) windowed metrics for a user-defined CT window:
-            * delay_area_window = ∫_W max(-f(t),0) dt
-            * mean_shift_window = (1/|W|) ∫_W f(t) dt
-            * mean_delay_window = (1/|W|) ∫_W max(-f(t),0) dt
+            * delay_area_window = integral over W of max(-f(t),0) dt
+            * mean_shift_window = (1/|W|) integral over W of f(t) dt
+            * mean_delay_window = (1/|W|) integral over W of max(-f(t),0) dt
        - (NEW) delay centroid (lobe centroid):
             * Delay centroid:
                 - ct_centroid_delay: circular weighted mean of CT with weights w(t)=max(-f(t),0)
@@ -36,6 +36,14 @@ CRITICAL FIXES
 
 Input table must have columns:
   Species, Animal, CT, Phase_Shift
+------------------------------------------------------------
+Null 2 (CT-independence) Test:
+- Tests "Is phase shift systematically dependent on CT?" (vs being random noise).
+- Procedure: Animal-blocked CT shuffle. For each animal, shuffle CT values among its
+  observations, keeping Phase_Shift values fixed/ordered. Fit common PRC.
+- Statistic: Energy E = integral f(t)^2 dt.
+- P-value: One-sided (upper). If observed structure > shuffled structure, p is small.
+
 METRIC DEFINITIONS (in terms of the fitted PRC curve f(CT))
 ------------------------------------------------------------
 
@@ -147,17 +155,11 @@ def _validate_and_clean(df: pd.DataFrame, period: float) -> pd.DataFrame:
     df["CT"] = np.mod(df["CT"].values, period)
 
     species_levels = sorted(df["Species"].unique().tolist())
-    if len(species_levels) != 2:
-        _die(
-            f"This script supports exactly 2 species levels. "
-            f"Found {len(species_levels)}: {species_levels}"
-        )
     return df
-
 
 def _fourier_terms(ct: np.ndarray, period: float, nharm: int) -> Tuple[np.ndarray, List[str]]:
     """
-    Returns columns: sin(2πk ct/period), cos(2πk ct/period) for k=1..nharm
+    Returns columns: sin(2*pi*k*ct/period), cos(2*pi*k*ct/period) for k=1..nharm
     """
     ct = np.asarray(ct, dtype=float)
     cols = []
@@ -177,38 +179,37 @@ def _build_design_matrices(
     period: float,
     nharm: int,
     species_specific_curve: bool,
-    species_levels: List[str],
+    species_levels: Optional[List[str]],
 ) -> Tuple[np.ndarray, np.ndarray, List[str]]:
     """
-    OLS fixed-effects design:
-
-    Shared curve model:
-      y = b0 + bS*I(species=B) + sum_k [a_k sin_k + c_k cos_k] + e
-
-    Species-specific curve model:
-      y = b0 + bS*I(species=B)
-          + sum_k [a_k sin_k + c_k cos_k]
-          + sum_k [aS_k I(species=B)*sin_k + cS_k I(species=B)*cos_k]
-          + e
-
-    Baseline species is species_levels[0]; indicator I(species=B)=1 for species_levels[1].
+    OLS fixed-effects design.
+    If species_levels is None or len < 2, fits a single common curve:
+      y = b0 + sum_k [a_k sin_k + c_k cos_k] + e
+    Otherwise fits shared or species-specific curves using the binary indicator I(species=B).
     """
     ct = df["CT"].values.astype(float)
     y = df["Phase_Shift"].values.astype(float)
 
-    sp = df["Species"].values.astype(str)
-    spB = (sp == species_levels[1]).astype(float)
-
     F, fnames = _fourier_terms(ct, period=period, nharm=nharm)
+    X_parts = [np.ones((len(df), 1), dtype=float)]
+    names = ["Intercept"]
 
-    X_parts = [np.ones((len(df), 1), dtype=float), spB.reshape(-1, 1)]
-    names = ["Intercept", f"Species[{species_levels[1]}]"]
+    # Check if we have 2-species logic
+    two_species = (species_levels is not None) and (len(species_levels) >= 2)
+
+    if two_species:
+        # Standard 2-species setup
+        sp = df["Species"].values.astype(str)
+        # Safe lookup in case species_levels has strict list
+        spB = (sp == species_levels[1]).astype(float)
+        X_parts.append(spB.reshape(-1, 1))
+        names.append(f"Species[{species_levels[1]}]")
 
     if F.shape[1] > 0:
         X_parts.append(F)
         names.extend(fnames)
 
-    if species_specific_curve and F.shape[1] > 0:
+    if two_species and species_specific_curve and F.shape[1] > 0:
         FX = F * spB.reshape(-1, 1)
         X_parts.append(FX)
         names.extend([f"{n}:Species[{species_levels[1]}]" for n in fnames])
@@ -430,6 +431,7 @@ def _find_zero_crossings(ct: np.ndarray, y: np.ndarray, period: float) -> List[f
             out.append(float(ct[i] + frac * (ct[i + 1] - ct[i])))
 
     # Wrap segment (ct[-1] -> ct[0] + period)
+    # This explicitly handles the wrap-around case, satisfying the header claim.
     y0, y1 = y[-1], y[0]
     if (y0 < 0 and y1 > 0) or (y0 > 0 and y1 < 0):
         ct0 = ct[-1]
@@ -649,6 +651,133 @@ def _animal_blocked_permutation_pvalue(
 
     p_perm = (exceed + 1.0) / (len(D_perm) + 1.0)
     return float(D_obs), float(p_perm), D_perm
+
+
+def _within_animal_ct_shuffle_null2_pvalue(
+    df: pd.DataFrame,
+    period: float,
+    nharm: int,
+    grid_ct: np.ndarray,
+    nperm: int,
+    seed: int,
+    species_specific_curve: bool,
+    species_levels: Optional[List[str]],
+) -> Dict[str, Any]:
+    """
+    Null 2 Test: Are phase shifts systematically dependent on CT?
+    Test stat E = integral f(t)^2 dt (Energy of the PRC).
+    Permutation: Shuffle CTs within animal.
+    """
+    rng = np.random.default_rng(seed)
+
+    # Helper to fit and compute Energy on grid_ct
+    # Use trapz for energy integration to match other integrals
+    def get_energy(dframe):
+        X, y, _ = _build_design_matrices(
+            dframe, period=period, nharm=nharm, species_specific_curve=species_specific_curve, species_levels=species_levels
+        )
+        try:
+            res = _fit_ols(X, y)
+        except Exception:
+            return None
+
+        # Predict on grid for the "first species" (or the only curve)
+        # If species_levels is None, we need a dummy call to _predict_curve logic
+        # But _predict_curve iterates species_levels.
+        # So we manually predict here since we are fitting a single curve (usually).
+        # We constructed X_full for dframe. On the grid, we need X_grid.
+        
+        # Build grid X
+        # For single curve, we pretend species is irrelevant.
+        # Construct Xg for the grid.
+        n_grid = len(grid_ct)
+        df_grid = pd.DataFrame({
+            "CT": grid_ct,
+            "Phase_Shift": np.zeros(n_grid),
+            "Species": ["_DUMMY_"] * n_grid, # Ignored if species_levels is None
+            "Animal": ["_PRED_"] * n_grid
+        })
+        Xg, _, _ = _build_design_matrices(
+            df_grid, period=period, nharm=nharm, species_specific_curve=species_specific_curve, species_levels=species_levels
+        )
+        
+        # Predicted mean
+        fe = np.asarray(res.params)
+        mean_curve = Xg @ fe
+        
+        # Energy = integral (mean_curve^2)
+        # Using trapz
+        eng = np.trapz(mean_curve**2, grid_ct)
+        return float(eng)
+
+    E_perm_empty: List[float] = []
+    
+    # 1. Observed
+    E_obs = get_energy(df)
+    if E_obs is None:
+        return {
+            "E_obs": float("nan"), "p_value": float("nan"), "n_successful": 0,
+            "E_perm_mean": None, "E_perm_median": None, "note": "Observed fit failed",
+            "E_perm": E_perm_empty
+        }
+
+    # 2. Permutation
+    # Pre-group indices by animal
+    groups = df.groupby("Animal")
+    animal_indices = groups.indices # dict: animal_id -> array of row indices
+
+    # We will shuffle CT values in place within copies of df
+    ct_values_orig = df["CT"].values.copy()
+    
+    E_perms = []
+    
+    for i in range(nperm):
+        # Construct permuted CT vector
+        ct_perm = ct_values_orig.copy()
+        
+        # Shuffle within each animal
+        # We use the index arrays
+        for idxs in animal_indices.values():
+            # Extract subsample
+            sub_cts = ct_perm[idxs]
+            rng.shuffle(sub_cts)
+            ct_perm[idxs] = sub_cts
+            
+        df_perm = df.copy()
+        df_perm["CT"] = ct_perm
+        
+        Ep = get_energy(df_perm)
+        if Ep is not None:
+            E_perms.append(Ep)
+
+        if (i + 1) % max(10, nperm // 10) == 0:
+            print(f"[Null2] Permutation {i+1}/{nperm} complete")
+
+    n_succ = len(E_perms)
+    if n_succ == 0:
+        return {
+            "E_obs": E_obs, "p_value": float("nan"), "n_successful": 0,
+            "E_perm_mean": None, "E_perm_median": None, "note": "All perms failed",
+            "E_perm": E_perms
+        }
+
+    # One-sided p-value: proportion of perms with Energy >= E_obs
+    count_exceed = sum(1 for e in E_perms if e >= E_obs)
+    p_val = (count_exceed + 1.0) / (n_succ + 1.0)
+    
+    note = ""
+    if n_succ < 0.8 * nperm:
+        note = f"Warning: low success rate ({n_succ}/{nperm})"
+
+    return {
+        "E_obs": E_obs,
+        "p_value": p_val,
+        "n_successful": n_succ,
+        "E_perm_mean": float(np.mean(E_perms)),
+        "E_perm_median": float(np.median(E_perms)),
+        "note": note,
+        "E_perm": E_perms # Full distribution
+    }
 
 
 def _get_feature_keys(
@@ -1091,7 +1220,17 @@ def main():
     )
     ap.add_argument("--feature_perm", action="store_true", help="Run animal-blocked feature permutation tests (default False)")
 
+    # Null 2 (CT-independence)
+    ap.add_argument("--null2_test", action="store_true", help="Run Null 2 test for CT-independence (within-animal shuffle)")
+    ap.add_argument("--null2_nperm", type=int, default=None, help="Permutations for Null 2 (defaults to --nperm)")
+
     args = ap.parse_args()
+
+    os.makedirs(args.outdir, exist_ok=True)
+
+    # Defaults
+    if args.null2_nperm is None:
+        args.null2_nperm = args.nperm
 
     # Early validation
     if (args.delay_window_start is None) != (args.delay_window_end is None):
@@ -1114,6 +1253,102 @@ def main():
 
     # Generate grid
     grid_ct = np.linspace(0, args.period, args.grid_n, endpoint=False)
+
+    # Null 2 Test (Early execution to allow < 2 species)
+    null2_summary = None
+    if args.null2_test:
+        print(f"\nRunning Null 2 (CT-independence) tests (nperm={args.null2_nperm})...")
+        null2_summary = {}
+        
+        # 1. Full Dataset
+        print("  [Null2] Full dataset...")
+        res_full_n2 = _within_animal_ct_shuffle_null2_pvalue(
+            df=df,
+            period=args.period,
+            nharm=args.nharm,
+            grid_ct=grid_ct,
+            nperm=args.null2_nperm,
+            seed=args.seed + 2000,
+            species_specific_curve=False, # Single common curve
+            species_levels=None           # Ignore species differences
+        )
+        # Extract distribution safely
+        E_perm_full = res_full_n2.pop("E_perm", [])
+        
+        # Ensure header even if empty
+        full_perm_csv = "null2_full_E_perm.csv"
+        if not E_perm_full:
+            pd.DataFrame(columns=["E_perm"]).to_csv(os.path.join(args.outdir, full_perm_csv), index=False)
+        else:
+            pd.DataFrame({"E_perm": E_perm_full}).to_csv(os.path.join(args.outdir, full_perm_csv), index=False)
+        
+        res_full_n2["perm_csv_path"] = full_perm_csv
+        
+        with open(os.path.join(args.outdir, "null2_full.json"), "w", encoding="utf-8") as f:
+            json.dump(res_full_n2, f, indent=2)
+            
+        null2_summary["full"] = res_full_n2
+        
+        # 2. Per-Species (if >= 1 species present)
+        if len(species_levels) >= 1:
+            null2_summary["per_species"] = {}
+            for sp in species_levels:
+                print(f"  [Null2] Species {sp}...")
+                df_sp = df[df["Species"] == sp].copy()
+                res_sp_n2 = _within_animal_ct_shuffle_null2_pvalue(
+                    df=df_sp,
+                    period=args.period,
+                    nharm=args.nharm,
+                    grid_ct=grid_ct,
+                    nperm=args.null2_nperm,
+                    seed=args.seed + 3000 + species_levels.index(sp),
+                    species_specific_curve=False,
+                    species_levels=None
+                )
+                E_perm_sp = res_sp_n2.pop("E_perm", [])
+                
+                safe_sp = sp.replace(" ", "_").replace("/", "_")
+                sp_perm_csv = f"null2_{safe_sp}_E_perm.csv"
+                
+                if not E_perm_sp:
+                    pd.DataFrame(columns=["E_perm"]).to_csv(os.path.join(args.outdir, sp_perm_csv), index=False)
+                else:
+                    pd.DataFrame({"E_perm": E_perm_sp}).to_csv(os.path.join(args.outdir, sp_perm_csv), index=False)
+
+                res_sp_n2["perm_csv_path"] = sp_perm_csv
+
+                with open(os.path.join(args.outdir, f"null2_{safe_sp}.json"), "w", encoding="utf-8") as f:
+                    json.dump(res_sp_n2, f, indent=2)
+                
+                null2_summary["per_species"][sp] = res_sp_n2
+
+    # Enforce exactly 2 species for the main comparison
+    if len(species_levels) != 2:
+        if args.null2_test:
+            # Early exit for Null 2 run
+            print(f"Null2 completed. Skipping main PRC comparison because species_levels != 2 (found {len(species_levels)}).")
+            summary = {
+                "run_metadata": {
+                    "input": args.input,
+                    "outdir": args.outdir,
+                    "period": args.period,
+                    "nharm": args.nharm,
+                    "grid_n": args.grid_n,
+                    "seed": args.seed,
+                    "nperm": args.nperm,
+                    "null2_nperm": args.null2_nperm,
+                    "species_levels": species_levels,
+                    "n_animals_by_species": df.groupby("Species")["Animal"].nunique().to_dict(),
+                    "n_stimulations_by_species": df.groupby("Species").size().to_dict(),
+                },
+                "null2_ct_independence": null2_summary,
+                "note": "Null2-only run. Main PRC comparison requires exactly 2 species and was skipped."
+            }
+            with open(os.path.join(args.outdir, "summary.json"), "w", encoding="utf-8") as f:
+                json.dump(summary, f, indent=2)
+            sys.exit(0)
+        else:
+            _die(f"This script currently requires exactly 2 species levels for PRC comparison. Found: {len(species_levels)}.")
 
     # 1) Fit full model on observed data
     print("Fitting species-specific PRC model (OLS Fourier)...")
@@ -1340,6 +1575,7 @@ def main():
         "ols_params_full": dict(zip(names_full, res_full.params.tolist())),
         "features_point_estimates": features,
         "bootstrap_features": boot_summary,
+        "null2_ct_independence": null2_summary,
     }
 
     with open(os.path.join(args.outdir, "summary.json"), "w", encoding="utf-8") as f:
